@@ -87,6 +87,20 @@ update_IC <- function(session, from, to, input) {
   updateSelectInput(session, paste0(to, "_", "time_scale"), selected = input[[paste0(from, "_", "time_scale")]])
 }
 
+#Guard against non-positive flow or ratio values used as divisors
+validate_feed_divisors <- function(Q, ratio, ChlorineAdd, AmmoniaAdd, Method) {
+  if (Method == "simadd") {
+    if (ChlorineAdd %in% c("gas", "liquid") || AmmoniaAdd %in% c("gas", "liquid")) {
+      if (!is.numeric(Q) || length(Q) != 1 || !is.finite(Q) || Q <= 0) {
+        stop("Plant production (Q) must be a finite number greater than 0 MGD.")
+      }
+    }
+    if (AmmoniaAdd == "ratio" && (!is.numeric(ratio) || length(ratio) != 1 || !is.finite(ratio) || ratio <= 0)) {
+      stop("Chlorine to nitrogen ratio must be a finite number greater than 0.")
+    }
+  }
+}
+
 #Define function to extract initial conditions for reporting back out as a summary table
 initial_conditions <- function(TOTCl_mgL, TOTCl_gas_lbs, TOTCl_liquid_lbs, TOTCl_liquid_percent,
                                TOTNH_mgL, TOTNH_gas_lbs, TOTNH_liquid_lbs, TOTNH_liquid_percent, ratio, Q,
@@ -96,6 +110,8 @@ initial_conditions <- function(TOTCl_mgL, TOTCl_gas_lbs, TOTCl_liquid_lbs, TOTCl
                                time_input_h, time_input_d, Method, ChlorineAdd, AmmoniaAdd, time_scale) {
 
   #Get initial conditions based on various possible input scenarios
+
+  validate_feed_divisors(Q, ratio, ChlorineAdd, AmmoniaAdd, Method)
 
   #Simultaneous addition
   if (Method == "simadd") {
@@ -141,7 +157,8 @@ initial_conditions <- function(TOTCl_mgL, TOTCl_gas_lbs, TOTCl_liquid_lbs, TOTCl
   }
 
   #Initial chlorine to nitrogen ratio calculations common to all scenarios
-  ratio_ic_N <- (TOTCl_ic + Mono_ic + Di_ic)/(TOTNH_ic + Mono_ic*14/71 + Di_ic*14/(71*2))
+  denom_ic_N <- TOTNH_ic + Mono_ic*14/71 + Di_ic*14/(71*2)
+  ratio_ic_N <- if (is.finite(denom_ic_N) && denom_ic_N > 0) (TOTCl_ic + Mono_ic + Di_ic)/denom_ic_N else NA_real_
   ratio_ic_NH <- round(ratio_ic_N*14/17, digits = 2)
   ratio_ic_N <- round(ratio_ic_N, digits = 2)
 
@@ -177,6 +194,8 @@ simulate_chloramine <- function(TOTCl_mgL, TOTCl_gas_lbs, TOTCl_liquid_lbs, TOTC
                                 time_input_h, time_input_d, Method, ChlorineAdd, AmmoniaAdd, time_scale) {
 
   #Set initial concentrations based on various possible input scenarios
+
+  validate_feed_divisors(Q, ratio, ChlorineAdd, AmmoniaAdd, Method)
 
   #Simultaneous addition
   if (Method == "simadd") {
@@ -239,21 +258,22 @@ simulate_chloramine <- function(TOTCl_mgL, TOTCl_gas_lbs, TOTCl_liquid_lbs, TOTC
   #Hours to seconds conversion
   if (time_scale == "hours") {
     time_sim_s <- time_input_h * 60 * 60
-    time_fast <- seq(from = 0, to = 1799, by = 1)
-    time_mid <- seq(from = 1800, to = time_sim_s, by = 30)
-    time <- c(time_fast, time_mid, time_sim_s)
+    time_fast <- seq(from = 0, to = min(1799, time_sim_s), by = 1)
+    time_mid <- if (time_sim_s >= 1800) seq(from = 1800, to = time_sim_s, by = 30) else numeric(0)
+    time <- sort(unique(c(time_fast, time_mid, time_sim_s)))
   }
 
   #Days to seconds conversion
   if (time_scale == "days") {
     time_sim_s <- time_input_d * 60 * 60 * 24
-    time_fast <- seq(from = 0, to = 1799, by = 1)
-    time_mid <- seq(from = 1800, to = 86370, by = 30)
-    time_slow <- seq(from = 86400, to = time_sim_s, by = 3600)
-    time <- c(time_fast, time_mid, time_slow, time_sim_s)
+    time_fast <- seq(from = 0, to = min(1799, time_sim_s), by = 1)
+    time_mid <- if (time_sim_s >= 1800) seq(from = 1800, to = min(86370, time_sim_s), by = 30) else numeric(0)
+    time_slow <- if (time_sim_s >= 86400) seq(from = 86400, to = time_sim_s, by = 3600) else numeric(0)
+    time <- sort(unique(c(time_fast, time_mid, time_slow, time_sim_s)))
   }
 
   #Calculate equilibrium constants for chloramine system adjusted for temperature
+  #Polynomials match Wahman (AWWA) / www/manual.pdf Table 3 verbatim (note minor rounding offsets vs CRC/Bates-Pinching at 25 C)
   KHOCl <- 10^(-(1.18e-4 * T_K^2 - 7.86e-2 * T_K + 20.5))  #10^-7.6
   KNH4 <- 10^(-(1.03e-4 * T_K^2 - 9.21e-2 * T_K + 27.6))   #10^-9.25
   KH2CO3 <- 10^(-(1.48e-4 * T_K^2 - 9.39e-2 * T_K + 21.2)) #10^-6.35
@@ -280,7 +300,9 @@ simulate_chloramine <- function(TOTCl_mgL, TOTCl_gas_lbs, TOTCl_liquid_lbs, TOTC
   alpha2TOTCO <- 1/(1 + H/KHCO3 + H^2/(KH2CO3*KHCO3))
 
   #Calculate total carbonate concentration (moles/L) based on user-entered pH and alkalinity
-  TOTCO <- (Alk/50000 + H - OH)/(alpha1TOTCO + 2 * alpha2TOTCO)
+  #Clamp to >= 0 so low-alkalinity/high-pH conditions do not yield negative carbonate species or negative k5.
+  #Note: assumes total alkalinity is carbonate alkalinity (non-carbonate bases such as OCl- or NH3 are not subtracted).
+  TOTCO <- max(0, (Alk/50000 + H - OH)/(alpha1TOTCO + 2 * alpha2TOTCO))
 
   #Calculate carbonate species concentrations (moles/L)
   H2CO3 <- alpha0TOTCO*TOTCO
@@ -290,10 +312,11 @@ simulate_chloramine <- function(TOTCl_mgL, TOTCl_gas_lbs, TOTCl_liquid_lbs, TOTC
   #Calculated rate constants (moles/L and seconds) adjusted for temperature
   k1 <- 6.6e8 * exp(-1510/T_K)                #4.2e6
   k2 <- 1.38e8 * exp(-8800/T_K)               #2.1e-5
-  k3 <- 3.0e5 * exp(-2010/T_K)                #2.8e2
+  k3 <- 3.0e5 * exp(-2010/T_K)                #3.5e2 at 25 C
   k4 <- 6.5e-7
   k5H <- 1.05e7 * exp(-2169/T_K)              #6.9e3
-  k5HCO3 <- 4.2e31 * exp(-22144/T_K)          #2.2e-1
+  #Note: Vikesland et al. (2001) calibrated k5HCO3 over 4-30 C; T_C > 30 C extrapolates sharply (~11.1x from 25 to 35 C)
+  k5HCO3 <- 4.2e31 * exp(-22144/T_K)          #2.3e-1 at 25 C
   k5H2CO3 <- 8.19e6 * exp(-4026/T_K)          #1.1e1
   k5 <- k5H*H + k5HCO3*HCO3 + k5H2CO3*H2CO3
   k6 <- 6.0e4
@@ -345,10 +368,11 @@ simulate_chloramine <- function(TOTCl_mgL, TOTCl_gas_lbs, TOTCl_liquid_lbs, TOTC
   sim_data$Trichloramine <- sim_data$NCl3*71000*3
   sim_data$Free_Chlorine <- sim_data$TOTCl*71000
   sim_data$Free_Ammonia <- sim_data$TOTNH*14000
+  #Note: redox intermediate I is excluded from Total_Ammonia totals (negligible under typical conditions)
   sim_data$Total_Ammonia_N <- (sim_data$TOTNH + sim_data$NH2Cl + sim_data$NHCl2 + sim_data$NCl3)*14000
   sim_data$Total_Ammonia_NH3 <- (sim_data$TOTNH + sim_data$NH2Cl + sim_data$NHCl2 + sim_data$NCl3)*17000
-  sim_data$Cl2N <- sim_data$Total_Chlorine/sim_data$Total_Ammonia_N
-  sim_data$Cl2NH3 <- sim_data$Total_Chlorine/sim_data$Total_Ammonia_NH3
+  sim_data$Cl2N <- ifelse(sim_data$Total_Ammonia_N > 0, sim_data$Total_Chlorine/sim_data$Total_Ammonia_N, NA_real_)
+  sim_data$Cl2NH3 <- ifelse(sim_data$Total_Ammonia_NH3 > 0, sim_data$Total_Chlorine/sim_data$Total_Ammonia_NH3, NA_real_)
   sim <- melt(sim_data, id.vars="time", variable.name="chemical", value.name="concentration")
 }
 
@@ -392,7 +416,7 @@ plot_sim <- function(sim, chem, type, time_scale) {
     plot <- ggplot(subset(sim_simple, chemical %in% chem), aes(x=time, y=concentration, colour=chemical)) +
       geom_line(size = 1) +
       xlab(timelabel) +
-      aes(ymin=0) +
+      expand_limits(y = 0) +
       ylab(expression(Chlorine~(mg~Cl[2]~L^-1)~and~Free~Ammonia~(mg~N~L^-1)~Concentrations)) +
       facet_wrap(~ chemical, ncol = 1, scales = "free_y") +
       annotate("segment", x = -Inf, xend = Inf, y = -Inf, yend = -Inf, size = 1) +
@@ -405,7 +429,7 @@ plot_sim <- function(sim, chem, type, time_scale) {
     plot <- ggplot(subset(sim_simple, chemical %in% chem), aes(x=time, y=concentration, colour=chemical)) +
       geom_line(size = 1) +
       xlab(timelabel) +
-      aes(ymin=0) +
+      expand_limits(y = 0) +
       ylab(expression(Chlorine~(mg~Cl[2]~L^-1)~and~Free~Ammonia~(mg~N~L^-1)~Concentrations)) +
       guides(colour = guide_legend(ncol = 2)) +
       scale_colour_manual (values = cb_palette) +
@@ -417,7 +441,7 @@ plot_sim <- function(sim, chem, type, time_scale) {
     plot <- ggplot(subset(sim, chemical %in% c("Cl2N", "Cl2NH3")), aes(x=time, y=concentration, colour=chemical)) +
       geom_line(size = 1) +
       xlab(timelabel) +
-      aes(ymin=0) +
+      expand_limits(y = 0) +
       ylab(expression(Chlorine~to~Nitrogen~(Cl[2]:N)~or~Chlorine~to~Ammonia~(Cl[2]:NH[3])~Mass~Ratio)) +
       scale_colour_manual(labels = c("Chlorine:Nitrogen", "Chlorine:Ammonia"), values = cb_palette) +
       guides(colour = guide_legend(nrow = 2)) +
@@ -481,6 +505,20 @@ server <- function(input, output, session) {
     params <- lapply(sim_Names, function(p) {
       input[[paste0(prefix, "_", p)]]
     })
+    names(params) <- sim_Names
+    params
+  }
+
+  check_shiny_divisors <- function(params) {
+    if (identical(params$Method, "simadd")) {
+      uses_Q <- params$ChlorineAdd %in% c("gas", "liquid") || params$AmmoniaAdd %in% c("gas", "liquid")
+      if (uses_Q) {
+        validate(need(is.numeric(params$Q) && length(params$Q) == 1 && is.finite(params$Q) && params$Q > 0, "Plant production (Q) must be greater than 0 MGD."))
+      }
+      if (identical(params$AmmoniaAdd, "ratio")) {
+        validate(need(is.numeric(params$ratio) && length(params$ratio) == 1 && is.finite(params$ratio) && params$ratio > 0, "Chlorine to nitrogen ratio must be greater than 0."))
+      }
+    }
   }
 
   #Run chloramine system simulation based on provided initial conditions
@@ -489,7 +527,11 @@ server <- function(input, output, session) {
     if(input$simupdateA == 0) return(NULL)
 
     #Isolate simulation run only on input$simupdate button selection
-    isolate(do.call(simulate_chloramine, sim_Params("A")))
+    isolate({
+      params <- sim_Params("A")
+      check_shiny_divisors(params)
+      do.call(simulate_chloramine, params)
+    })
   })
 
   simB <- reactive({
@@ -497,7 +539,11 @@ server <- function(input, output, session) {
     if(input$simupdateB == 0) return(NULL)
 
     #Isolate simulation run only on input$simupdate button selection
-    isolate(do.call(simulate_chloramine, sim_Params("B")))
+    isolate({
+      params <- sim_Params("B")
+      check_shiny_divisors(params)
+      do.call(simulate_chloramine, params)
+    })
   })
 
   #Get initial conditions summary table
@@ -506,8 +552,11 @@ server <- function(input, output, session) {
     if(input$simupdateA == 0) return(NULL)
 
     #Isolate simulation run only on input$simupdate button selection
-    isolate(DT::datatable(
-      do.call(initial_conditions, sim_Params("A")),
+    isolate({
+      params <- sim_Params("A")
+      check_shiny_divisors(params)
+      DT::datatable(
+      do.call(initial_conditions, params),
       options = list(
         dom = "t",
         pageLength = 15,
@@ -519,7 +568,8 @@ server <- function(input, output, session) {
           list(searchable = FALSE, targets = c(0,1))
           )
         )
-      ))
+      )
+    })
     },
     server = FALSE)
 
@@ -528,8 +578,11 @@ server <- function(input, output, session) {
     if(input$simupdateB == 0) return(NULL)
 
     #Isolate simulation run only on input$simupdate button selection
-    isolate(DT::datatable(
-      do.call(initial_conditions, sim_Params("B")),
+    isolate({
+      params <- sim_Params("B")
+      check_shiny_divisors(params)
+      DT::datatable(
+      do.call(initial_conditions, params),
       options = list(
         dom = "t",
         pageLength = 15,
@@ -541,7 +594,8 @@ server <- function(input, output, session) {
           list(searchable = FALSE, targets = c(0,1))
           )
         )
-      ))
+      )
+    })
     },
     server = FALSE)
 
@@ -1040,7 +1094,7 @@ render_data_inputs <- function(prefix, prefix2) {
                          step = 0.5),
              br(),
              bsTooltip(id = paste0(prefix, "_", "T_C"),
-                       "Set slider to known water temperature in degrees Celsius (held constant during simulations)",
+                       "Set slider to known water temperature in degrees Celsius (held constant during simulations; rate constants were calibrated over 4-30 C, so values > 30 C are extrapolated)",
                        "left",
                        options = list(container = "body")),
 
